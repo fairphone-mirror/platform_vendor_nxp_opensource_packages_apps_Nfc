@@ -851,7 +851,7 @@ jintArray SecureElement::getActiveSecureElementList(JNIEnv* e) {
   uint8_t num_of_nfcee_present = 0;
   tNFA_HANDLE nfcee_handle[MAX_NFCEE];
   tNFA_EE_STATUS nfcee_status[MAX_NFCEE];
-  jint seId = 0;
+  jint seId[MAX_NFCEE] = {0};
   int cnt = 0;
   int i;
   DLOG_IF(INFO, nfc_debug_enabled) << StringPrintf("%s: enter", __func__);
@@ -862,36 +862,47 @@ jintArray SecureElement::getActiveSecureElementList(JNIEnv* e) {
   DLOG_IF(INFO, nfc_debug_enabled) << StringPrintf(
       "%s: num_of_nfcee_present:%d", __func__, num_of_nfcee_present);
 
-  jintArray list = e->NewIntArray(num_of_nfcee_present);  // allocate array
-
-  for (i = 0; i < num_of_nfcee_present; i++) {
+  for (i = 0; i < mActualNumEe; i++) {
     nfcee_handle[i] = mNfceeData_t.mNfceeHandle[i];
     nfcee_status[i] = mNfceeData_t.mNfceeStatus[i];
 
     if (nfcee_handle[i] == EE_HANDLE_0xF3 &&
         nfcee_status[i] == NFC_NFCEE_STATUS_ACTIVE) {
-      seId = getGenericEseId(EE_HANDLE_0xF3 & ~NFA_HANDLE_GROUP_EE);
+      seId[i] = getGenericEseId(EE_HANDLE_0xF3 & ~NFA_HANDLE_GROUP_EE);
       DLOG_IF(INFO, nfc_debug_enabled)
           << StringPrintf("%s: eSE Active", __func__);
     }
 
     if (nfcee_handle[i] == EE_HANDLE_0xF4 &&
         nfcee_status[i] == NFC_NFCEE_STATUS_ACTIVE) {
-      seId = getGenericEseId(EE_HANDLE_0xF4 & ~NFA_HANDLE_GROUP_EE);
+      seId[i] = getGenericEseId(EE_HANDLE_0xF4 & ~NFA_HANDLE_GROUP_EE);
       DLOG_IF(INFO, nfc_debug_enabled)
           << StringPrintf("%s: UICC/SIM/SIM1 Active", __func__);
     }
 
     if (nfcee_handle[i] == EE_HANDLE_0xF8 &&
         nfcee_status[i] == NFC_NFCEE_STATUS_ACTIVE) {
-      seId = getGenericEseId(EE_HANDLE_0xF8 & ~NFA_HANDLE_GROUP_EE);
+      seId[i] = getGenericEseId(EE_HANDLE_0xF8 & ~NFA_HANDLE_GROUP_EE);
       DLOG_IF(INFO, nfc_debug_enabled)
           << StringPrintf("%s: UICC/SIM/SIM1 Active", __func__);
     }
 
     DLOG_IF(INFO, nfc_debug_enabled)
-        << StringPrintf("%s: Generic-ID %u = 0x%02X", __func__, i, seId);
-    e->SetIntArrayRegion(list, cnt++, 1, &seId);
+        << StringPrintf("%s: Generic-ID %u = 0x%02X", __func__, i, seId[i]);
+
+    if (seId[i] != 0) {
+        cnt++;
+    }
+  }
+
+  jintArray list = e->NewIntArray(cnt);  // allocate array
+  cnt = 0;
+  for (i = 0; i < MAX_NFCEE; i++) {
+    if (seId[i] != 0) {
+        DLOG_IF(INFO, nfc_debug_enabled)
+            << StringPrintf("%s: List[%d] = 0x%02X", __func__, cnt, seId[i]);
+        e->SetIntArrayRegion(list, cnt++, 1, &seId[i]);
+    }
   }
 
   DLOG_IF(INFO, nfc_debug_enabled) << StringPrintf("%s: exit", __func__);
