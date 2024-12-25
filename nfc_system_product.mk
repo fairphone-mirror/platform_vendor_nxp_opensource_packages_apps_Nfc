@@ -1,5 +1,7 @@
 ifeq ($(TARGET_FWK_SUPPORTS_FULL_VALUEADDS), true)
-TARGET_USES_QSSI_NQ_NFC := true
+ifeq ($(BOARD_USES_SAMSUNG_NFC), true)
+    TARGET_USES_QSSI_NQ_NFC := false
+endif
 
 NQ_SYSTEM_NFC := NQNfcNci
 NQ_SYSTEM_NFC += libnqnfc-nci
