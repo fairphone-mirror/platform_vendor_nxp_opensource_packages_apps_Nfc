@@ -120,9 +120,10 @@ public class HostNfcFEmulationManager {
         if (DBG) Log.d(TAG, "notifyHostEmulationData");
         String nfcid2 = findNfcid2(data);
         ComponentName resolvedServiceName = null;
+        NfcFServiceInfo resolvedService = null;
         synchronized (mLock) {
             if (nfcid2 != null) {
-                NfcFServiceInfo resolvedService = mT3tIdentifiersCache.resolveNfcid2(nfcid2);
+                resolvedService = mT3tIdentifiersCache.resolveNfcid2(nfcid2);
                 if (resolvedService != null) {
                     resolvedServiceName = resolvedService.getComponent();
                 }
@@ -154,9 +155,15 @@ public class HostNfcFEmulationManager {
                     mPendingPacket = data;
                     mState = STATE_W4_SERVICE;
                 }
+
+                int uid = -1;
+                if(resolvedService != null) {
+                    uid = resolvedService.getUid();
+                }
                 NfcStatsLog.write(NfcStatsLog.NFC_CARDEMULATION_OCCURRED,
                                NfcStatsLog.NFC_CARDEMULATION_OCCURRED__CATEGORY__HCE_PAYMENT,
-                               "HCEF");
+                               "HCEF",
+                               uid);
                 break;
             case STATE_W4_SERVICE:
                 Log.d(TAG, "Unexpected packet in STATE_W4_SERVICE");

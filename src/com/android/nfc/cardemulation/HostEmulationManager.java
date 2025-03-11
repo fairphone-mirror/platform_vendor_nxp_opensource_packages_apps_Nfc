@@ -157,6 +157,7 @@ public class HostEmulationManager {
         Log.d(TAG, "notifyHostEmulationData");
         String selectAid = findSelectAid(data);
         ComponentName resolvedService = null;
+        ApduServiceInfo resolvedServiceInfo = null;
         AidResolveInfo resolveInfo = null;
         synchronized (mLock) {
             if (mState == STATE_IDLE) {
@@ -204,10 +205,12 @@ public class HostEmulationManager {
                         return;
                     }
                     resolvedService = defaultServiceInfo.getComponent();
+                    resolvedServiceInfo = defaultServiceInfo;
                 } else if (mActiveServiceName != null) {
                     for (ApduServiceInfo serviceInfo : resolveInfo.services) {
                         if (mActiveServiceName.equals(serviceInfo.getComponent())) {
                             resolvedService = mActiveServiceName;
+                            resolvedServiceInfo = serviceInfo;
                             break;
                         }
                     }
@@ -225,6 +228,7 @@ public class HostEmulationManager {
             switch (mState) {
             case STATE_W4_SELECT:
                 if (selectAid != null) {
+                    int uid = resolvedServiceInfo.getUid();
                     Messenger existingService = bindServiceIfNeededLocked(resolvedService);
                     if (existingService != null) {
                         Log.d(TAG, "Binding to existing service");
@@ -240,11 +244,13 @@ public class HostEmulationManager {
                     if(CardEmulation.CATEGORY_PAYMENT.equals(resolveInfo.category))
                       NfcStatsLog.write(NfcStatsLog.NFC_CARDEMULATION_OCCURRED,
                                      NfcStatsLog.NFC_CARDEMULATION_OCCURRED__CATEGORY__HCE_PAYMENT,
-                                     "HCE");
+                                     "HCE",
+                                     uid);
                     else
                       NfcStatsLog.write(NfcStatsLog.NFC_CARDEMULATION_OCCURRED,
                                      NfcStatsLog.NFC_CARDEMULATION_OCCURRED__CATEGORY__HCE_OTHER,
-                                     "HCE");
+                                     "HCE",
+                                     uid);
 
                 } else {
                     Log.d(TAG, "Dropping non-select APDU in STATE_W4_SELECT");

@@ -43,7 +43,7 @@ import android.content.res.Resources.NotFoundException;
 import android.media.AudioAttributes;
 import android.media.SoundPool;
 import android.net.Uri;
-import android.nfc.BeamShareData;
+import android.nfc.AvailableNfcAntenna;
 import android.nfc.ErrorCodes;
 import android.nfc.FormatException;
 import android.nfc.IAppCallback;
@@ -58,6 +58,7 @@ import android.nfc.INfcUnlockHandler;
 import android.nfc.ITagRemovedCallback;
 import android.nfc.NdefMessage;
 import android.nfc.NfcAdapter;
+import android.nfc.NfcAntennaInfo;
 import android.nfc.Tag;
 import android.nfc.TechListParcel;
 import android.nfc.TransceiveResult;
@@ -112,6 +113,9 @@ import com.nxp.nfc.INxpWlcCallBack;
 import com.nxp.nfc.NfcConstants;
 import com.nxp.nfc.NxpNfcAdapter;
 
+import org.json.JSONException;
+import org.json.JSONObject;
+
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileDescriptor;
@@ -138,6 +142,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -155,6 +160,7 @@ public class NfcService implements DeviceHostListener {
     private static final String SYSTEM_UI = "com.android.systemui";
     public static final String NXP_PREF = "NfcServiceNxpPrefs";
     public static final String PREF = "NfcServicePrefs";
+    public static final String PREF_TAG_APP_LIST = "TagIntentAppPreferenceListPrefs";
     private static final String PREF_CUR_SELECTED_UICC_ID = "current_selected_uicc_id";
     private int SECURE_ELEMENT_UICC_SLOT_DEFAULT = 1;
     static final int UICC_CONFIGURED = 0x00;
@@ -165,7 +171,6 @@ public class NfcService implements DeviceHostListener {
     static final boolean NDEF_PUSH_ON_DEFAULT = true;
     static final String PREF_SECURE_NFC_ON = "secure_nfc_on";
     static final boolean SECURE_NFC_ON_DEFAULT = false;
-    static final String PREF_FIRST_BEAM = "first_beam";
     static final String PREF_FIRST_BOOT = "first_boot";
 
     static final String PREF_ANTENNA_BLOCKED_MESSAGE_SHOWN = "antenna_blocked_message_shown";
@@ -173,9 +178,6 @@ public class NfcService implements DeviceHostListener {
 
     public static final int ROUTE_LOC_MASK=8;
     public static final int TECH_TYPE_MASK=11;
-    static final String TRON_NFC_CE = "nfc_ce";
-    static final String TRON_NFC_P2P = "nfc_p2p";
-    static final String TRON_NFC_TAG = "nfc_tag";
     static final String NATIVE_LOG_FILE_PATH = "/data/misc/nfc/logs";
     static final String NATIVE_LOG_FILE_NAME = "native_crash_logs";
     static final int NATIVE_CRASH_FILE_SIZE = 1024 * 1024;
@@ -183,21 +185,21 @@ public class NfcService implements DeviceHostListener {
     static final int TECH_TYPE_A= 0x01;
     static final int TECH_TYPE_F= 0x04;
     static final int MSG_NDEF_TAG = 0;
-    static final int MSG_LLCP_LINK_ACTIVATION = 1;
-    static final int MSG_LLCP_LINK_DEACTIVATED = 2;
+    // Previously used: MSG_LLCP_LINK_ACTIVATION = 1
+    // Previously used: MSG_LLCP_LINK_DEACTIVATED = 2
     static final int MSG_MOCK_NDEF = 3;
-    static final int MSG_LLCP_LINK_FIRST_PACKET = 4;
+    // Previously used: MSG_LLCP_LINK_FIRST_PACKET = 4
     static final int MSG_ROUTE_AID = 5;
     static final int MSG_UNROUTE_AID = 6;
     static final int MSG_COMMIT_ROUTING = 7;
-    static final int MSG_INVOKE_BEAM = 8;
+    // Previously used: MSG_INVOKE_BEAM = 8
     static final int MSG_RF_FIELD_ACTIVATED = 9;
     static final int MSG_RF_FIELD_DEACTIVATED = 10;
     static final int MSG_RESUME_POLLING = 11;
     static final int MSG_REGISTER_T3T_IDENTIFIER = 12;
     static final int MSG_DEREGISTER_T3T_IDENTIFIER = 13;
     static final int MSG_TAG_DEBOUNCE = 14;
-    static final int MSG_UPDATE_STATS = 15;
+    // Previously used: MSG_UPDATE_STATS = 15
     static final int MSG_APPLY_SCREEN_STATE = 16;
     static final int MSG_TRANSACTION_EVENT = 17;
     static final int MSG_PREFERRED_PAYMENT_CHANGED = 18;
@@ -239,8 +241,6 @@ public class NfcService implements DeviceHostListener {
     // Negative value for NO polling delay
     static final int NO_POLL_DELAY = -1;
 
-    // Update stats every 4 hours
-    static final long STATS_UPDATE_INTERVAL_MS = 4 * 60 * 60 * 1000;
     static final long MAX_POLLING_PAUSE_TIMEOUT = 40000;
 
     static final int MAX_TOAST_DEBOUNCE_TIME = 10000;
@@ -296,10 +296,6 @@ public class NfcService implements DeviceHostListener {
 
     // Default delay used for presence checks
     static final int DEFAULT_PRESENCE_CHECK_DELAY = 125;
-
-    // The amount of time we wait before manually launching
-    // the Beam animation when called through the share menu.
-    static final int INVOKE_BEAM_DELAY_MS = 1000;
 
     // RF field events as defined in NFC extras
     public static final String ACTION_RF_FIELD_ON_DETECTED =
@@ -407,6 +403,11 @@ public class NfcService implements DeviceHostListener {
     private final BackupManager mBackupManager;
 
     private final SecureRandom mCookieGenerator = new SecureRandom();
+
+    // Tag app preference list for the target UserId.
+    HashMap<Integer, HashMap<String, Boolean>> mTagAppPrefList =
+            new HashMap<Integer, HashMap<String, Boolean>>();
+
     // cached version of installed packages requesting Android.permission.NFC_TRANSACTION_EVENTS
     // for current user and profiles. The Integer part is the userId.
     HashMap<Integer, List<String>> mNfcEventInstalledPackages =
@@ -424,7 +425,6 @@ public class NfcService implements DeviceHostListener {
     int mScreenState;
     int mPreviousScreenState;
     boolean mInProvisionMode; // whether we're in setup wizard and enabled NFC provisioning
-    boolean mIsNdefPushEnabled;
     boolean mIsSecureNfcEnabled;
     NfcDiscoveryParameters mCurrentDiscoveryParameters =
             NfcDiscoveryParameters.getNfcOffParameters();
@@ -449,10 +449,6 @@ public class NfcService implements DeviceHostListener {
     // Only accessed on one thread so doesn't need locking
     NdefMessage mLastReadNdefMessage;
 
-    // Metrics
-    AtomicInteger mNumTagsDetected;
-    AtomicInteger mNumP2pDetected;
-    AtomicInteger mNumHceDetected;
     ToastHandler mToastHandler;
     // mState is protected by this, however it is only modified in onCreate()
     // and the default AsyncTask thread so it is read unprotected from that
@@ -466,6 +462,7 @@ public class NfcService implements DeviceHostListener {
     private DeviceHost mDeviceHost;
     private SharedPreferences mPrefs;
     private SharedPreferences.Editor mPrefsEditor;
+    private SharedPreferences mTagAppPrefListPrefs;
     private PowerManager.WakeLock mRoutingWakeLock;
     private PowerManager.WakeLock mRequireUnlockWakeLock;
     private PowerManager.WakeLock mEeWakeLock;
@@ -475,7 +472,6 @@ public class NfcService implements DeviceHostListener {
     int mEndSound;
     int mErrorSound;
     SoundPool mSoundPool; // playback synchronized on this
-    P2pLinkManager mP2pLinkManager;
     TagService mNfcTagService;
     boolean mIsSecureElementOpened = false;
     boolean mSEClientAccessState = false;
@@ -487,7 +483,6 @@ public class NfcService implements DeviceHostListener {
     boolean mIsDebugBuild;
     boolean mIsHceCapable;
     boolean mIsHceFCapable;
-    boolean mIsBeamCapable;
     boolean mIsSecureNfcCapable;
     boolean mIsRequestUnlockShowed;
     boolean mIsRecovering;
@@ -521,6 +516,9 @@ public class NfcService implements DeviceHostListener {
 
     private IVrManager vrManager;
     boolean mIsVrModeEnabled;
+
+    private final boolean mIsTagAppPrefSupported;
+
     private final boolean mIsAlwaysOnSupported;
     private final Set<INfcControllerAlwaysOnListener> mAlwaysOnListeners =
         Collections.synchronizedSet(new HashSet<>());
@@ -604,8 +602,6 @@ public class NfcService implements DeviceHostListener {
     @Override
     public void onHostCardEmulationDeactivated(int technology) {
         if (mCardEmulationManager != null) {
-            // Do metrics here so we don't slow the CE path down
-            mNumHceDetected.incrementAndGet();
             mCardEmulationManager.onHostCardEmulationDeactivated(technology);
         }
     }
@@ -615,8 +611,6 @@ public class NfcService implements DeviceHostListener {
      */
     @Override
     public void onLlcpLinkActivated(NfcDepEndpoint device) {
-        if (!mIsBeamCapable) return;
-        sendMessage(NfcService.MSG_LLCP_LINK_ACTIVATION, device);
     }
 
     /**
@@ -624,8 +618,6 @@ public class NfcService implements DeviceHostListener {
      */
     @Override
     public void onLlcpLinkDeactivated(NfcDepEndpoint device) {
-        if (!mIsBeamCapable) return;
-        sendMessage(NfcService.MSG_LLCP_LINK_DEACTIVATED, device);
     }
 
     @Override
@@ -641,9 +633,6 @@ public class NfcService implements DeviceHostListener {
      */
     @Override
     public void onLlcpFirstPacketReceived(NfcDepEndpoint device) {
-        if (!mIsBeamCapable) return;
-        mNumP2pDetected.incrementAndGet();
-        sendMessage(NfcService.MSG_LLCP_LINK_FIRST_PACKET, device);
     }
 
     @Override
@@ -681,7 +670,6 @@ public class NfcService implements DeviceHostListener {
     public void onNfcTransactionEvent(byte[] aid, byte[] data, String seName) {
         byte[][] dataObj = {aid, data, seName.getBytes()};
         sendMessage(NfcService.MSG_TRANSACTION_EVENT, dataObj);
-        NfcStatsLog.write(NfcStatsLog.NFC_CARDEMULATION_OCCURRED, NfcStatsLog.NFC_CARDEMULATION_OCCURRED__CATEGORY__OFFHOST, seName);
     }
 
     @Override
@@ -817,10 +805,6 @@ public class NfcService implements DeviceHostListener {
         mScreenState = mScreenStateHelper.checkScreenState();
         mPreviousScreenState = mScreenState;
 
-        mNumTagsDetected = new AtomicInteger();
-        mNumP2pDetected = new AtomicInteger();
-        mNumHceDetected = new AtomicInteger();
-
         mBackupManager = new BackupManager(mContext);
 
         // Intents for all users
@@ -841,22 +825,9 @@ public class NfcService implements DeviceHostListener {
         ownerFilter.addDataScheme("package");
         mContext.registerReceiverAsUser(mOwnerReceiver, UserHandle.ALL, ownerFilter, null, null);
 
-        IntentFilter policyFilter = new IntentFilter(DevicePolicyManager.ACTION_DEVICE_POLICY_MANAGER_STATE_CHANGED);
-        mContext.registerReceiverAsUser(mPolicyReceiver, UserHandle.ALL, policyFilter, null, null);
-
         updatePackageCache();
 
         PackageManager pm = mContext.getPackageManager();
-        mIsBeamCapable = pm.hasSystemFeature(PackageManager.FEATURE_NFC_BEAM);
-        mIsNdefPushEnabled =
-            mPrefs.getBoolean(PREF_NDEF_PUSH_ON, NDEF_PUSH_ON_DEFAULT) &&
-            mIsBeamCapable;
-        if (mIsBeamCapable) {
-            mP2pLinkManager = new P2pLinkManager(
-                mContext, mHandoverDataParser, mDeviceHost.getDefaultLlcpMiu(),
-                mDeviceHost.getDefaultLlcpRwSize());
-        }
-        enforceBeamShareActivityPolicy(mContext, new UserHandle(mUserId));
 
         mIsHceCapable =
                 pm.hasSystemFeature(PackageManager.FEATURE_NFC_HOST_CARD_EMULATION) ||
@@ -909,9 +880,10 @@ public class NfcService implements DeviceHostListener {
         mIsAlwaysOnSupported =
             mContext.getResources().getBoolean(R.bool.nfcc_always_on_allowed);
 
-        new EnableDisableTask().execute(TASK_BOOT);  // do blocking boot tasks
+        mIsTagAppPrefSupported =
+            mContext.getResources().getBoolean(R.bool.tag_intent_app_pref_supported);
 
-        mHandler.sendEmptyMessageDelayed(MSG_UPDATE_STATS, STATS_UPDATE_INTERVAL_MS);
+        new EnableDisableTask().execute(TASK_BOOT);  // do blocking boot tasks
 
         IVrManager mVrManager = IVrManager.Stub.asInterface(ServiceManager.getService(
                 mContext.VR_SERVICE));
@@ -931,6 +903,100 @@ public class NfcService implements DeviceHostListener {
         } catch (Exception e) {
           Log.e(TAG, "Error Initializing WLC service module");
         }
+    }
+
+    private void initTagAppPrefList() {
+        if (!mIsTagAppPrefSupported) return;
+        mTagAppPrefList.clear();
+        mTagAppPrefListPrefs = mContext.getSharedPreferences(PREF_TAG_APP_LIST,
+                Context.MODE_PRIVATE);
+        try {
+            if (mTagAppPrefListPrefs != null) {
+                UserManager um = mContext.createContextAsUser(
+                        UserHandle.of(ActivityManager.getCurrentUser()), 0)
+                        .getSystemService(UserManager.class);
+                List<UserHandle> luh = um.getEnabledProfiles();
+                for (UserHandle uh : luh) {
+                    HashMap<String, Boolean> map = new HashMap<>();
+                    int userId = uh.getIdentifier();
+                    String jsonString =
+                            mTagAppPrefListPrefs.getString(Integer.toString(userId),
+                                    (new JSONObject()).toString());
+                    if (jsonString != null) {
+                        JSONObject jsonObject = new JSONObject(jsonString);
+                        Iterator<String> keysItr = jsonObject.keys();
+                        while (keysItr.hasNext()) {
+                            String key = keysItr.next();
+                            Boolean value = jsonObject.getBoolean(key);
+                            map.put(key, value);
+                            if (DBG) Log.d(TAG, "uid:" + userId + "key:" + key + ": " + value);
+                        }
+                    }
+                    mTagAppPrefList.put(userId, map);
+                }
+            } else {
+                Log.e(TAG, "Can't get PREF_TAG_APP_LIST");
+            }
+        } catch (JSONException e) {
+            Log.e(TAG, "JSONException: " + e);
+        }
+    }
+
+    private void storeTagAppPrefList() {
+        if (!mIsTagAppPrefSupported) return;
+        mTagAppPrefListPrefs = mContext.getSharedPreferences(PREF_TAG_APP_LIST,
+                Context.MODE_PRIVATE);
+        if (mTagAppPrefListPrefs != null) {
+            UserManager um = mContext.createContextAsUser(
+                    UserHandle.of(ActivityManager.getCurrentUser()), 0)
+                    .getSystemService(UserManager.class);
+            List<UserHandle> luh = um.getEnabledProfiles();
+            for (UserHandle uh : luh) {
+                SharedPreferences.Editor editor = mTagAppPrefListPrefs.edit();
+                int userId = uh.getIdentifier();
+                HashMap<String, Boolean> map;
+                synchronized (NfcService.this) {
+                    map = mTagAppPrefList.getOrDefault(userId, new HashMap<>());
+                }
+                if (map.size() > 0) {
+                    String userIdStr = Integer.toString(userId);
+                    JSONObject jsonObject = new JSONObject(map);
+                    String jsonString = jsonObject.toString();
+                    editor.remove(userIdStr).putString(userIdStr, jsonString).apply();
+                }
+            }
+        } else {
+            Log.e(TAG, "Can't get PREF_TAG_APP_LIST");
+        }
+    }
+    private boolean isPackageInstalled(String pkgName, int userId) {
+        final PackageInfo info;
+        try {
+            info = mContext.createContextAsUser(UserHandle.of(userId), 0)
+                    .getPackageManager().getPackageInfo(pkgName, PackageManager.MATCH_ALL);
+        } catch (PackageManager.NameNotFoundException e) {
+            return false;
+        }
+        return info != null;
+    }
+    // Remove obsolete entries
+    // return true if the preference list changed.
+    private boolean renewTagAppPrefList() {
+        if (!mIsTagAppPrefSupported) return false;
+        boolean changed = false;
+        UserManager um = mContext.createContextAsUser(
+                UserHandle.of(ActivityManager.getCurrentUser()), 0)
+                .getSystemService(UserManager.class);
+        List<UserHandle> luh = um.getEnabledProfiles();
+        for (UserHandle uh : luh) {
+            int userId = uh.getIdentifier();
+            synchronized (NfcService.this) {
+                changed = mTagAppPrefList.getOrDefault(userId, new HashMap<>())
+                        .keySet().removeIf(k2 -> !isPackageInstalled(k2, userId));
+            }
+        }
+        if (DBG) Log.d(TAG, "TagAppPreference changed " + changed);
+        return changed;
     }
 
     private boolean isSEServiceAvailable() {
@@ -1117,6 +1183,11 @@ public class NfcService implements DeviceHostListener {
                     if (initialized) {
                         SystemProperties.set("nfc.initialized", "true");
                     }
+                    if (mIsTagAppPrefSupported) {
+                        synchronized (NfcService.this) {
+                            initTagAppPrefList();
+                        }
+                    }
                     break;
             }
 
@@ -1180,9 +1251,6 @@ public class NfcService implements DeviceHostListener {
 
             synchronized (NfcService.this) {
                 mObjectMap.clear();
-                if (mIsBeamCapable) {
-                    mP2pLinkManager.enableDisable(mIsNdefPushEnabled, true);
-                }
                 onPreferredPaymentChanged(NfcAdapter.PREFERRED_PAYMENT_LOADED);
             }
 
@@ -1254,10 +1322,6 @@ public class NfcService implements DeviceHostListener {
 
             if (mIsHceCapable) {
                 mCardEmulationManager.onNfcDisabled();
-            }
-
-            if (mIsBeamCapable) {
-                mP2pLinkManager.enableDisable(false, false);
             }
 
             // Disable delay polling when disabling
@@ -1348,31 +1412,6 @@ public class NfcService implements DeviceHostListener {
         return mUserId;
     }
 
-    void enforceBeamShareActivityPolicy(Context context, UserHandle uh) {
-        UserManager um = (UserManager) context.getSystemService(Context.USER_SERVICE);
-        IPackageManager mIpm = IPackageManager.Stub.asInterface(ServiceManager.getService("package"));
-        boolean isGlobalEnabled = mIsNdefPushEnabled;
-        boolean isActiveForUser =
-            (!um.hasUserRestriction(UserManager.DISALLOW_OUTGOING_BEAM, uh)) &&
-            isGlobalEnabled && mIsBeamCapable;
-        if (DBG) {
-            Log.d(TAG, "Enforcing a policy change on user: " + uh.toString() +
-                    ", isActiveForUser = " + isActiveForUser);
-        }
-        try {
-            mIpm.setComponentEnabledSetting(new ComponentName(
-                    BeamShareActivity.class.getPackageName(),
-                    BeamShareActivity.class.getName()),
-                    isActiveForUser ?
-                            PackageManager.COMPONENT_ENABLED_STATE_ENABLED :
-                            PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
-                            PackageManager.DONT_KILL_APP,
-                    uh.getIdentifier());
-        } catch (RemoteException e) {
-            Log.w(TAG, "Unable to change Beam status for user " + uh);
-        }
-    }
-
     public boolean isSecureNfcEnabled() {
         return mIsSecureNfcEnabled;
     }
@@ -1454,39 +1493,6 @@ public class NfcService implements DeviceHostListener {
         }
 
         @Override
-        public boolean isNdefPushEnabled() throws RemoteException {
-            synchronized (NfcService.this) {
-                return mState == NfcAdapter.STATE_ON && mIsNdefPushEnabled;
-            }
-        }
-
-        @Override
-        public boolean enableNdefPush() throws RemoteException {
-            NfcPermissions.enforceAdminPermissions(mContext);
-            synchronized (NfcService.this) {
-                if (mIsNdefPushEnabled || !mIsBeamCapable) {
-                    return true;
-                }
-                Log.i(TAG, "enabling NDEF Push");
-                mPrefsEditor.putBoolean(PREF_NDEF_PUSH_ON, true);
-                mPrefsEditor.apply();
-                mIsNdefPushEnabled = true;
-                // Propagate the state change to all user profiles
-                UserManager um = (UserManager) mContext.getSystemService(Context.USER_SERVICE);
-                List <UserHandle> luh = um.getUserProfiles();
-                for (UserHandle uh : luh){
-                    enforceBeamShareActivityPolicy(mContext, uh);
-                }
-                enforceBeamShareActivityPolicy(mContext, new UserHandle(mUserId));
-                if (isNfcEnabled()) {
-                    mP2pLinkManager.enableDisable(true, true);
-                }
-                mBackupManager.dataChanged();
-            }
-            return true;
-        }
-
-        @Override
         public boolean isNfcSecureEnabled() throws RemoteException {
             synchronized (NfcService.this) {
                 return mIsSecureNfcEnabled;
@@ -1525,32 +1531,6 @@ public class NfcService implements DeviceHostListener {
             NfcStatsLog.write(NfcStatsLog.NFC_STATE_CHANGED,
                     mIsSecureNfcEnabled ? NfcStatsLog.NFC_STATE_CHANGED__STATE__ON_LOCKED :
                     NfcStatsLog.NFC_STATE_CHANGED__STATE__ON);
-            return true;
-        }
-
-        @Override
-        public boolean disableNdefPush() throws RemoteException {
-            NfcPermissions.enforceAdminPermissions(mContext);
-            synchronized (NfcService.this) {
-                if (!mIsNdefPushEnabled || !mIsBeamCapable) {
-                    return true;
-                }
-                Log.i(TAG, "disabling NDEF Push");
-                mPrefsEditor.putBoolean(PREF_NDEF_PUSH_ON, false);
-                mPrefsEditor.apply();
-                mIsNdefPushEnabled = false;
-                // Propagate the state change to all user profiles
-                UserManager um = (UserManager) mContext.getSystemService(Context.USER_SERVICE);
-                List <UserHandle> luh = um.getUserProfiles();
-                for (UserHandle uh : luh){
-                    enforceBeamShareActivityPolicy(mContext, uh);
-                }
-                enforceBeamShareActivityPolicy(mContext, new UserHandle(mUserId));
-                if (isNfcEnabled()) {
-                    mP2pLinkManager.enableDisable(false, true);
-                }
-                mBackupManager.dataChanged();
-            }
             return true;
         }
 
@@ -1594,16 +1574,6 @@ public class NfcService implements DeviceHostListener {
         @Override
         public void setAppCallback(IAppCallback callback) {
             NfcPermissions.enforceUserPermissions(mContext);
-
-            // don't allow Beam for managed profiles, or devices with a device owner or policy owner
-            UserInfo userInfo = mUserManager.getUserInfo(UserHandle.getCallingUserId());
-            if (!mUserManager.hasUserRestriction(UserManager.DISALLOW_OUTGOING_BEAM,
-                        userInfo.getUserHandle()) &&
-                    mIsBeamCapable) {
-                mP2pLinkManager.setNdefCallback(callback, Binder.getCallingUid());
-            } else if (DBG) {
-                Log.d(TAG, "Disabling default Beam behavior");
-            }
         }
 
         @Override
@@ -1648,47 +1618,6 @@ public class NfcService implements DeviceHostListener {
         }
 
         @Override
-        public void invokeBeam() {
-            if (!mIsBeamCapable) {
-                return;
-            }
-            NfcPermissions.enforceUserPermissions(mContext);
-
-            if (mForegroundUtils.isInForeground(Binder.getCallingUid())) {
-                mP2pLinkManager.onManualBeamInvoke(null);
-            } else {
-                Log.e(TAG, "Calling activity not in foreground.");
-            }
-        }
-
-        @Override
-        public void invokeBeamInternal(BeamShareData shareData) {
-            NfcPermissions.enforceAdminPermissions(mContext);
-            Message msg = Message.obtain();
-            msg.what = MSG_INVOKE_BEAM;
-            msg.obj = shareData;
-            // We have to send this message delayed for two reasons:
-            // 1) This is an IPC call from BeamShareActivity, which is
-            //    running when the user has invoked Beam through the
-            //    share menu. As soon as BeamShareActivity closes, the UI
-            //    will need some time to rebuild the original Activity.
-            //    Waiting here for a while gives a better chance of the UI
-            //    having been rebuilt, which means the screenshot that the
-            //    Beam animation is using will be more accurate.
-            // 2) Similarly, because the Activity that launched BeamShareActivity
-            //    with an ACTION_SEND intent is now in paused state, the NDEF
-            //    callbacks that it has registered may no longer be valid.
-            //    Allowing the original Activity to resume will make sure we
-            //    it has a chance to re-register the NDEF message / callback,
-            //    so we share the right data.
-            //
-            //    Note that this is somewhat of a hack because the delay may not actually
-            //    be long enough for 2) on very slow devices, but there's no better
-            //    way to do this right now without additional framework changes.
-            mHandler.sendMessageDelayed(msg, INVOKE_BEAM_DELAY_MS);
-        }
-
-        @Override
         public INfcTag getNfcTagInterface() throws RemoteException {
             return mNfcTagService;
         }
@@ -1727,14 +1656,6 @@ public class NfcService implements DeviceHostListener {
         public void dispatch(Tag tag) throws RemoteException {
             NfcPermissions.enforceAdminPermissions(mContext);
             mNfcDispatcher.dispatchTag(tag);
-        }
-
-        @Override
-        public void setP2pModes(int initiatorModes, int targetModes) throws RemoteException {
-            NfcPermissions.enforceAdminPermissions(mContext);
-            mDeviceHost.setP2pInitiatorModes(initiatorModes);
-            mDeviceHost.setP2pTargetModes(targetModes);
-            applyRouting(true);
         }
 
         @Override
@@ -1852,6 +1773,31 @@ public class NfcService implements DeviceHostListener {
             return true;
         }
 
+        @Override
+        public NfcAntennaInfo getNfcAntennaInfo() {
+            int positionX[] = mContext.getResources().getIntArray(
+                    R.array.antenna_x);
+            int positionY[] = mContext.getResources().getIntArray(
+                    R.array.antenna_y);
+            if(positionX.length != positionY.length){
+                return null;
+            }
+            int width = mContext.getResources().getInteger(R.integer.device_width);
+            int height = mContext.getResources().getInteger(R.integer.device_height);
+            List<AvailableNfcAntenna> availableNfcAntennas = new ArrayList<>();
+            for(int i = 0; i < positionX.length; i++){
+                if(positionX[i] >= width | positionY[i] >= height){
+                    return null;
+                }
+                availableNfcAntennas.add(new AvailableNfcAntenna(positionX[i], positionY[i]));
+            }
+            return new NfcAntennaInfo(
+                    width,
+                    height,
+                    mContext.getResources().getBoolean(R.bool.device_foldable),
+                    availableNfcAntennas);
+        }
+
         private int computeLockscreenPollMask(int[] techList) {
 
             Map<Integer, Integer> techCodeToMask = new HashMap<Integer, Integer>();
@@ -1933,6 +1879,19 @@ public class NfcService implements DeviceHostListener {
             }
         }
 
+        private int setTagAppPreferenceInternal(int userId, String pkg, boolean allow) {
+            if (!isPackageInstalled(pkg, userId)) {
+                return NfcAdapter.TAG_INTENT_APP_PREF_RESULT_PACKAGE_NOT_FOUND;
+            }
+            if (DBG) Log.i(TAG, "UserId:" + userId + " pkg:" + pkg + ":" + allow);
+            synchronized (NfcService.this) {
+                mTagAppPrefList.computeIfAbsent(userId, key -> new HashMap<String, Boolean>())
+                        .put(pkg, allow);
+            }
+            storeTagAppPrefList();
+            return NfcAdapter.TAG_INTENT_APP_PREF_RESULT_SUCCESS;
+        }
+
         @Override
         public boolean setControllerAlwaysOn(boolean value) throws RemoteException {
             NfcPermissions.enforceSetControllerAlwaysOnPermissions(mContext);
@@ -1970,6 +1929,26 @@ public class NfcService implements DeviceHostListener {
             if (!mIsAlwaysOnSupported) return;
 
             mAlwaysOnListeners.remove(listener);
+        }
+        @Override
+        public boolean isTagIntentAppPreferenceSupported() throws RemoteException {
+            NfcPermissions.enforceAdminPermissions(mContext);
+            return mIsTagAppPrefSupported;
+        }
+        @Override
+        public Map getTagIntentAppPreferenceForUser(int userId) throws RemoteException {
+            NfcPermissions.enforceAdminPermissions(mContext);
+            if (!mIsTagAppPrefSupported) throw new UnsupportedOperationException();
+            synchronized (NfcService.this) {
+                return mTagAppPrefList.getOrDefault(userId, new HashMap<>());
+            }
+        }
+        @Override
+        public int setTagIntentAppPreferenceForUser(int userId,
+                String pkg, boolean allow) throws RemoteException {
+            NfcPermissions.enforceAdminPermissions(mContext);
+            if (!mIsTagAppPrefSupported) throw new UnsupportedOperationException();
+            return setTagAppPreferenceInternal(userId, pkg, allow);
         }
     }
 
@@ -2227,20 +2206,12 @@ public class NfcService implements DeviceHostListener {
             if (pollTech == 0xFF && listenTech == 0xFF) {
                 //Recover to previous state.
                 try {
-                    if (!mIsNdefPushEnabled) {
-                        if (DBG) Log.d(TAG, "changeDiscoveryTech. Android Beam was temporarily enabled, so disable this.");
-                        mP2pLinkManager.enableDisable(false, true);
-                    }
                     mDeviceHost.doChangeDiscoveryTech(pollTech, listenTech);
                    } catch(NoSuchElementException e) {
                     Log.e(TAG, "Change Tech Binder was never registered.");
                 }
             } else {
                 //Change discovery tech.
-                    if (!mIsNdefPushEnabled) {
-                        if (DBG) Log.d(TAG, "changeDiscoveryTech. Android Beam is disabled, so enable this temporarily.");
-                        mP2pLinkManager.enableDisable(true, true);
-                    }
                     mDeviceHost.doChangeDiscoveryTech(pollTech, listenTech);
                   }
 
@@ -3001,43 +2972,21 @@ public class NfcService implements DeviceHostListener {
                 int rwSize,int testCaseId) throws RemoteException {
             NfcPermissions.enforceAdminPermissions(mContext);
 
-            if (serviceName == null || !mIsBeamCapable)
-                return false;
-
-            mP2pLinkManager.enableExtDtaSnepServer(serviceName, serviceSap, miu, rwSize,testCaseId);
-            return true;
+            return false;
         }
 
         public void disableServer() throws RemoteException {
-            if (!mIsBeamCapable)
-                return;
-            NfcPermissions.enforceAdminPermissions(mContext);
-            mP2pLinkManager.disableExtDtaSnepServer();
         }
 
         public boolean enableClient(String serviceName, int miu, int rwSize,
                 int testCaseId) throws RemoteException {
             NfcPermissions.enforceAdminPermissions(mContext);
 
-            if (testCaseId == 0 || !mIsBeamCapable)
-                return false;
-
-            if (testCaseId>20){
-                sIsShortRecordLayout=true;
-                testCaseId=testCaseId-20;
-            } else {
-                sIsShortRecordLayout=false;
-            }
-            Log.d("testCaseId", ""+testCaseId);
-            mP2pLinkManager.enableDtaSnepClient(serviceName, miu, rwSize, testCaseId);
-            return true;
+            return false;
         }
 
         public void disableClient() throws RemoteException {
-          if (!mIsBeamCapable)
-              return;
-          NfcPermissions.enforceAdminPermissions(mContext);
-          mP2pLinkManager.disableDtaSnepClient();
+            return;
         }
 
         public boolean registerMessageService(String msgServiceName)
@@ -3279,12 +3228,12 @@ public class NfcService implements DeviceHostListener {
                 }
             } else {
                 paramsBuilder.setTechMask(NfcDiscoveryParameters.NFC_POLL_DEFAULT);
-                paramsBuilder.setEnableP2p(mIsBeamCapable);
+                paramsBuilder.setEnableP2p(false);
             }
         } else if (screenState == ScreenStateHelper.SCREEN_STATE_ON_LOCKED && mInProvisionMode) {
             paramsBuilder.setTechMask(NfcDiscoveryParameters.NFC_POLL_DEFAULT);
             // enable P2P for MFM/EDU/Corp provisioning
-            paramsBuilder.setEnableP2p(mIsBeamCapable);
+            paramsBuilder.setEnableP2p(false);
         } else if (screenState == ScreenStateHelper.SCREEN_STATE_ON_LOCKED &&
             mNfcUnlockManager.isLockscreenPollingEnabled()) {
             int techMask = 0;
@@ -3735,10 +3684,6 @@ public class NfcService implements DeviceHostListener {
                     mDeviceHost.enableDiscovery(params, shouldRestart);
                     break;
                 }
-                case MSG_INVOKE_BEAM: {
-                    mP2pLinkManager.onManualBeamInvoke((BeamShareData)msg.obj);
-                    break;
-                }
                 case MSG_COMMIT_ROUTING: {
                     synchronized (NfcService.this) {
                         if (mState == NfcAdapter.STATE_OFF
@@ -3790,7 +3735,6 @@ public class NfcService implements DeviceHostListener {
 
                 case MSG_NDEF_TAG:
                     if (DBG) Log.d(TAG, "Tag detected, notifying applications");
-                    mNumTagsDetected.incrementAndGet();
                     TagEndpoint tag = (TagEndpoint) msg.obj;
                     byte[] debounceTagUid;
                     int debounceTagMs;
@@ -3887,46 +3831,6 @@ public class NfcService implements DeviceHostListener {
                     dispatchTagEndpoint(tag, readerParams);
                     break;
 
-                case MSG_LLCP_LINK_ACTIVATION:
-                    mPowerManager.userActivity(SystemClock.uptimeMillis(),
-                            PowerManager.USER_ACTIVITY_EVENT_OTHER, 0);
-                    if (mIsDebugBuild) {
-                        Intent actIntent = new Intent(ACTION_LLCP_UP);
-                        mContext.sendBroadcast(actIntent);
-                    }
-                    llcpActivated((NfcDepEndpoint) msg.obj);
-                    break;
-
-                case MSG_LLCP_LINK_DEACTIVATED:
-                    if (mIsDebugBuild) {
-                        Intent deactIntent = new Intent(ACTION_LLCP_DOWN);
-                        mContext.sendBroadcast(deactIntent);
-                    }
-                    NfcDepEndpoint device = (NfcDepEndpoint) msg.obj;
-                    boolean needsDisconnect = false;
-
-                    Log.d(TAG, "LLCP Link Deactivated message. Restart polling loop.");
-                    synchronized (NfcService.this) {
-                        /* Check if the device has been already unregistered */
-                        if (mObjectMap.remove(device.getHandle()) != null) {
-                            /* Disconnect if we are initiator */
-                            if (device.getMode() == NfcDepEndpoint.MODE_P2P_TARGET) {
-                                if (DBG) Log.d(TAG, "disconnecting from target");
-                                needsDisconnect = true;
-                            } else {
-                                if (DBG) Log.d(TAG, "not disconnecting from initiator");
-                            }
-                        }
-                    }
-                    if (needsDisconnect) {
-                        device.disconnect();  // restarts polling loop
-                    }
-
-                    mP2pLinkManager.onLlcpDeactivated();
-                    break;
-                case MSG_LLCP_LINK_FIRST_PACKET:
-                    mP2pLinkManager.onLlcpFirstPacketReceived();
-                    break;
                 case MSG_RF_FIELD_ACTIVATED:
                     Intent fieldOnIntent = new Intent(ACTION_RF_FIELD_ON_DETECTED);
                     sendNfcPermissionProtectedBroadcast(fieldOnIntent);
@@ -3965,22 +3869,6 @@ public class NfcService implements DeviceHostListener {
                             // Ignore
                         }
                     }
-                    break;
-                case MSG_UPDATE_STATS:
-                    if (mNumTagsDetected.get() > 0) {
-                        MetricsLogger.count(mContext, TRON_NFC_TAG, mNumTagsDetected.get());
-                        mNumTagsDetected.set(0);
-                    }
-                    if (mNumHceDetected.get() > 0) {
-                        MetricsLogger.count(mContext, TRON_NFC_CE, mNumHceDetected.get());
-                        mNumHceDetected.set(0);
-                    }
-                    if (mNumP2pDetected.get() > 0) {
-                        MetricsLogger.count(mContext, TRON_NFC_P2P, mNumP2pDetected.get());
-                        mNumP2pDetected.set(0);
-                    }
-                    removeMessages(MSG_UPDATE_STATS);
-                    sendEmptyMessageDelayed(MSG_UPDATE_STATS, STATS_UPDATE_INTERVAL_MS);
                     break;
 
                 case MSG_APPLY_SCREEN_STATE:
@@ -4320,6 +4208,11 @@ public class NfcService implements DeviceHostListener {
 
             try {
                 String reader = new String(readerByteArray, "UTF-8");
+                int uid = -1;
+                StringBuilder aidString = new StringBuilder(aid.length);
+                for (byte b : aid) {
+                    aidString.append(String.format("%02X", b));
+                }
                 for (int userId : mNfcEventInstalledPackages.keySet()) {
                     List<String> packagesOfUser = mNfcEventInstalledPackages.get(userId);
                     String[] installedPackages = new String[packagesOfUser.size()];
@@ -4334,24 +4227,65 @@ public class NfcService implements DeviceHostListener {
                     intent.putExtra(NfcAdapter.EXTRA_AID, aid);
                     intent.putExtra(NfcAdapter.EXTRA_DATA, data);
                     intent.putExtra(NfcAdapter.EXTRA_SECURE_ELEMENT_NAME, reader);
-                    StringBuilder aidString = new StringBuilder(aid.length);
-                    for (byte b : aid) {
-                        aidString.append(String.format("%02X", b));
-                    }
                     String url =
                             new String("nfc://secure:0/" + reader + "/" + aidString.toString());
                     intent.setData(Uri.parse(url));
 
                     final BroadcastOptions options = BroadcastOptions.makeBasic();
                     options.setBackgroundActivityStartsAllowed(true);
+
+                    Map<String, Integer> hasIntentPackages = mContext
+                            .getPackageManager()
+                            .queryBroadcastReceiversAsUser(intent, 0, UserHandle.of(userId))
+                            .stream()
+                            .collect(Collectors.toMap(
+                                      activity -> activity.activityInfo.applicationInfo.packageName,
+                                      activity -> activity.activityInfo.applicationInfo.uid));
+                    if (DBG) {
+                        String[] packageNames = hasIntentPackages
+                                .keySet().toArray(new String[hasIntentPackages.size()]);
+                        Log.d(TAG,
+                                "queryBroadcastReceiversAsUser: " + Arrays.toString(packageNames));
+                    }
+
                     for (int i = 0; i < nfcAccess.length; i++) {
                         if (nfcAccess[i]) {
+                            if (DBG) {
+                                Log.d(TAG,
+                                        "sendOffHostTransactionEvent to " + packagesOfUser.get(i));
+                            }
+                            if (uid == -1 && hasIntentPackages.containsKey(packagesOfUser.get(i))) {
+                                uid = hasIntentPackages.get(packagesOfUser.get(i));
+                            }
                             intent.setPackage(packagesOfUser.get(i));
                             mContext.sendBroadcastAsUser(intent, UserHandle.of(userId), null,
                                     options.toBundle());
                         }
                     }
                 }
+                String aidCategory = mCardEmulationManager
+                        .getRegisteredAidCategory(aidString.toString());
+                if (DBG) Log.d(TAG, "aid cateogry: " + aidCategory);
+
+                int offhostCategory;
+                switch (aidCategory) {
+                    case CardEmulation.CATEGORY_PAYMENT:
+                        offhostCategory = NfcStatsLog
+                              .NFC_CARDEMULATION_OCCURRED__CATEGORY__OFFHOST_PAYMENT;
+                        break;
+                    case CardEmulation.CATEGORY_OTHER:
+                        offhostCategory = NfcStatsLog
+                                .NFC_CARDEMULATION_OCCURRED__CATEGORY__OFFHOST_OTHER;
+                        break;
+                    default:
+                        offhostCategory = NfcStatsLog
+                            .NFC_CARDEMULATION_OCCURRED__CATEGORY__OFFHOST;
+                };
+
+                NfcStatsLog.write(NfcStatsLog.NFC_CARDEMULATION_OCCURRED,
+                        offhostCategory,
+                        reader,
+                        uid);
             } catch (RemoteException e) {
                 Log.e(TAG, "Error in isNfcEventAllowed() " + e);
             } catch (UnsupportedEncodingException e) {
@@ -4484,7 +4418,6 @@ public class NfcService implements DeviceHostListener {
                                 // Register P2P device
                                 mObjectMap.put(device.getHandle(), device);
                             }
-                            mP2pLinkManager.onLlcpActivated(device.getLlcpVersion());
                             return true;
                         } else {
                             /* should not happen */
@@ -4513,7 +4446,6 @@ public class NfcService implements DeviceHostListener {
                             // Register P2P device
                             mObjectMap.put(device.getHandle(), device);
                         }
-                        mP2pLinkManager.onLlcpActivated(device.getLlcpVersion());
                         return true;
                     }
                 } else {
@@ -4720,35 +4652,6 @@ public class NfcService implements DeviceHostListener {
                 int userId = intent.getIntExtra(Intent.EXTRA_USER_HANDLE, 0);
                 mUserId = userId;
                 updatePackageCache();
-                if (mIsBeamCapable) {
-                    int beamSetting =
-                        PackageManager.COMPONENT_ENABLED_STATE_DEFAULT;
-                    try {
-                        IPackageManager mIpm = IPackageManager.Stub.asInterface(
-                            ServiceManager.getService("package"));
-                        beamSetting = mIpm.getComponentEnabledSetting(new ComponentName(
-                                BeamShareActivity.class.getPackageName(),
-                                BeamShareActivity.class.getName()),
-                                userId);
-                    } catch(RemoteException e) {
-                        Log.e(TAG, "Error int getComponentEnabledSetting for BeamShareActivity");
-                    }
-                    synchronized (this) {
-                        if (beamSetting == PackageManager.COMPONENT_ENABLED_STATE_DISABLED) {
-                           mIsNdefPushEnabled = false;
-                        } else {
-                           mIsNdefPushEnabled = true;
-                        }
-                        // Propagate the state change to all user profiles
-                        UserManager um = (UserManager) mContext.getSystemService(Context.USER_SERVICE);
-                        List <UserHandle> luh = um.getUserProfiles();
-                        for (UserHandle uh : luh){
-                            enforceBeamShareActivityPolicy(mContext, uh);
-                        }
-                        enforceBeamShareActivityPolicy(mContext, new UserHandle(mUserId));
-                    }
-                    mP2pLinkManager.onUserSwitched(getUserId());
-                }
                 if (mIsHceCapable) {
                     mCardEmulationManager.onUserSwitched(getUserId());
                 }
@@ -4775,18 +4678,6 @@ public class NfcService implements DeviceHostListener {
                 if (isNfcEnabled()) {
                     mDeviceHost.shutdown();
                 }
-            }
-        }
-    };
-
-    private final BroadcastReceiver mPolicyReceiver = new BroadcastReceiver() {
-        @Override
-        public void onReceive(Context context, Intent intent){
-            String action = intent.getAction();
-            if (DevicePolicyManager.ACTION_DEVICE_POLICY_MANAGER_STATE_CHANGED
-                        .equals(action)) {
-                enforceBeamShareActivityPolicy(
-                    context, new UserHandle(getSendingUserId()));
             }
         }
     };
@@ -4880,6 +4771,28 @@ public class NfcService implements DeviceHostListener {
       }
     }
 
+    private void dumpTagAppPreference(PrintWriter pw) {
+        pw.println("mIsTagAppPrefSupported =" + mIsTagAppPrefSupported);
+        if (mIsTagAppPrefSupported) {
+            pw.println("TagAppPreference:");
+            UserManager um = mContext.createContextAsUser(
+                    UserHandle.of(ActivityManager.getCurrentUser()), 0)
+                    .getSystemService(UserManager.class);
+            List<UserHandle> luh = um.getEnabledProfiles();
+            for (UserHandle uh : luh) {
+                int userId = uh.getIdentifier();
+                HashMap<String, Boolean> map;
+                synchronized (NfcService.this) {
+                    map = mTagAppPrefList.getOrDefault(userId, new HashMap<>());
+                }
+                if (map.size() > 0) pw.println("userId=" + userId);
+                for (Map.Entry<String, Boolean> entry : map.entrySet()) {
+                    pw.println("pkg: " + entry.getKey() + " : " + entry.getValue());
+                }
+            }
+        }
+    }
+
     void dump(FileDescriptor fd, PrintWriter pw, String[] args) {
         if (mContext.checkCallingOrSelfPermission(android.Manifest.permission.DUMP)
                 != PackageManager.PERMISSION_GRANTED) {
@@ -4915,13 +4828,9 @@ public class NfcService implements DeviceHostListener {
 
         synchronized (this) {
             pw.println("mState=" + stateToString(mState));
-            pw.println("mIsZeroClickRequested=" + mIsNdefPushEnabled);
             pw.println("mScreenState=" + ScreenStateHelper.screenStateToString(mScreenState));
             pw.println("mIsSecureNfcEnabled=" + mIsSecureNfcEnabled);
             pw.println(mCurrentDiscoveryParameters);
-            if (mIsBeamCapable) {
-                mP2pLinkManager.dump(fd, pw, args);
-            }
             if (mIsHceCapable) {
                 mCardEmulationManager.dump(fd, pw, args);
             }
@@ -4974,29 +4883,18 @@ public class NfcService implements DeviceHostListener {
     private void dumpDebug(ProtoOutputStream proto) {
         proto.write(NfcServiceDumpProto.STATE, stateToProtoEnum(mState));
         proto.write(NfcServiceDumpProto.IN_PROVISION_MODE, mInProvisionMode);
-        proto.write(NfcServiceDumpProto.NDEF_PUSH_ENABLED, mIsNdefPushEnabled);
         proto.write(NfcServiceDumpProto.SCREEN_STATE,
                 ScreenStateHelper.screenStateToProtoEnum(mScreenState));
         proto.write(NfcServiceDumpProto.SECURE_NFC_ENABLED, mIsSecureNfcEnabled);
         proto.write(NfcServiceDumpProto.POLLING_PAUSED, mPollingPaused);
-        proto.write(NfcServiceDumpProto.NUM_TAGS_DETECTED, mNumTagsDetected.get());
-        proto.write(NfcServiceDumpProto.NUM_P2P_DETECTED, mNumP2pDetected.get());
-        proto.write(NfcServiceDumpProto.NUM_HCE_DETECTED, mNumHceDetected.get());
         proto.write(NfcServiceDumpProto.HCE_CAPABLE, mIsHceCapable);
         proto.write(NfcServiceDumpProto.HCE_F_CAPABLE, mIsHceFCapable);
-        proto.write(NfcServiceDumpProto.BEAM_CAPABLE, mIsBeamCapable);
         proto.write(NfcServiceDumpProto.SECURE_NFC_CAPABLE, mIsSecureNfcCapable);
         proto.write(NfcServiceDumpProto.VR_MODE_ENABLED, mIsVrModeEnabled);
 
         long token = proto.start(NfcServiceDumpProto.DISCOVERY_PARAMS);
         mCurrentDiscoveryParameters.dumpDebug(proto);
         proto.end(token);
-
-        if (mIsBeamCapable) {
-            token = proto.start(NfcServiceDumpProto.P2P_LINK_MANAGER);
-            mP2pLinkManager.dumpDebug(proto);
-            proto.end(token);
-        }
 
         if (mIsHceCapable) {
             token = proto.start(NfcServiceDumpProto.CARD_EMULATION_MANAGER);
